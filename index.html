@@ -1,0 +1,284 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8" />
+<title>VR 영상 스크린 — 좌/우/전체 흑백 (심플)</title>
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<style>
+  html,body{margin:0;height:100%;background:#000;overflow:hidden;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
+  #topbar{
+    position:fixed;left:10px;top:10px;z-index:30;display:flex;gap:10px;flex-wrap:wrap;align-items:center;
+    background:rgba(20,20,20,.72);color:#eee;border-radius:12px;padding:10px 12px;backdrop-filter:blur(6px)
+  }
+  #topbar label{font-size:13px;opacity:.95}
+  button,input[type="file"],select{
+    background:#2a2a2a;color:#fff;border:1px solid #444;border-radius:8px;padding:6px 10px;cursor:pointer
+  }
+  button:hover,input[type="file"]:hover,select:hover{background:#333}
+  #hint{position:fixed;bottom:10px;left:10px;color:#bbb;font-size:12px;opacity:.8;z-index:30}
+  canvas{display:block; touch-action: none;}
+  #vrHelp{position:fixed;right:12px;bottom:12px;color:#9ad;font-size:12px;opacity:.9;z-index:35;
+          background:rgba(0,0,30,.45);padding:6px 10px;border-radius:10px;border:1px solid #224}
+</style>
+</head>
+<body>
+  <!-- PC/비VR: 간단 UI -->
+  <div id="topbar">
+    <label>비디오: <input id="fileVideo" type="file" accept="video/*" /></label>
+    <button id="play">재생/일시정지</button>
+    <label>흑백 모드:
+      <select id="grayMode">
+        <option value="0">없음</option>
+        <option value="1">왼쪽만 흑백</option>
+        <option value="2">오른쪽만 흑백</option>
+        <option value="3">전체 흑백</option>
+      </select>
+    </label>
+    <label>화면 형태:
+      <select id="screenShape">
+        <option value="flat">직사각형</option>
+        <option value="curved">커브드</option>
+      </select>
+    </label>
+    <label>거리(m):
+      <select id="distance">
+        <option>1.5</option>
+        <option selected>2.0</option>
+        <option>2.5</option>
+        <option>3.0</option>
+      </select>
+    </label>
+    <label>너비(m):
+      <select id="width">
+        <option>1.6</option>
+        <option selected>2.0</option>
+        <option>2.4</option>
+        <option>3.0</option>
+      </select>
+    </label>
+  </div>
+
+  <div id="vrHelp">VR 컨트롤러: X=흑백모드 순환 / Y=커브드 토글 / A=거리 순환</div>
+
+  <script type="module">
+    import * as THREE from "https://unpkg.com/three@0.160.0/build/three.module.js";
+    import { VRButton } from "https://unpkg.com/three@0.160.0/examples/jsm/webxr/VRButton.js";
+
+    // ----- Renderer / Scene / Camera (VR 친화) -----
+    const renderer = new THREE.WebGLRenderer({antialias:true, alpha:false});
+    renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+    renderer.xr.enabled = true;
+    document.body.appendChild(renderer.domElement);
+    document.body.appendChild(VRButton.createButton(renderer));
+    const scene = new THREE.Scene();
+    const camera = new THREE.PerspectiveCamera(70, innerWidth/innerHeight, 0.1, 100);
+    camera.position.set(0, 1.6, 0); // HMD 높이 기준
+    scene.add(camera);
+    onResize();
+    window.addEventListener('resize', onResize);
+    function onResize(){ renderer.setSize(innerWidth, innerHeight); camera.aspect = innerWidth/innerHeight; camera.updateProjectionMatrix(); }
+
+    // ----- Video texture -----
+    const video = document.createElement('video');
+    video.playsInline = true; video.loop = true; video.muted = true; video.crossOrigin='anonymous';
+    const videoTex = new THREE.VideoTexture(video);
+    videoTex.colorSpace = THREE.SRGBColorSpace;
+
+    // placeholder
+    const ph = document.createElement('canvas'); ph.width=1920; ph.height=1080;
+    const g = ph.getContext('2d');
+    g.fillStyle="#102030"; g.fillRect(0,0,1920,1080);
+    g.fillStyle="#9ad"; g.font="72px system-ui"; g.textAlign="center"; g.textBaseline="middle";
+    g.fillText("Upload a video", 960, 540);
+    const phTex = new THREE.CanvasTexture(ph); phTex.colorSpace = THREE.SRGBColorSpace;
+
+    let sourceTex = phTex;
+    let vidW = 1920, vidH = 1080;
+
+    // ----- Screen (flat + curved) -----
+    const state = {
+      distance: 2.0,
+      width: 2.0,
+      shape: "flat", // "curved"
+      grayMode: 0,   // 0 none, 1 left, 2 right, 3 all
+    };
+
+    // Shader: 좌/우/전체 흑백
+    const material = new THREE.ShaderMaterial({
+      uniforms: {
+        map: {value: sourceTex},
+        texAspect: {value: vidW/vidH},
+        screenAspect: {value: 16/9},
+        grayMode: {value: state.grayMode},
+      },
+      vertexShader: `
+        varying vec2 vUv;
+        void main(){
+          vUv = uv;
+          gl_Position = projectionMatrix*modelViewMatrix*vec4(position,1.0);
+        }
+      `,
+      fragmentShader: `
+        precision highp float;
+        uniform sampler2D map;
+        uniform int grayMode;
+        varying vec2 vUv;
+        void main(){
+          vec4 base = texture2D(map, vUv);
+          float g = dot(base.rgb, vec3(0.299,0.587,0.114));
+          vec3 gray = vec3(g);
+          if(grayMode==0){
+            gl_FragColor = base;
+          }else if(grayMode==1){
+            // left half gray
+            gl_FragColor = vec4(mix(base.rgb, gray, step(vUv.x, 0.5)), base.a);
+          }else if(grayMode==2){
+            // right half gray
+            gl_FragColor = vec4(mix(base.rgb, gray, step(0.5, vUv.x)), base.a);
+          }else{
+            // all gray
+            gl_FragColor = vec4(gray, base.a);
+          }
+        }
+      `,
+      transparent: false
+    });
+
+    // Flat plane
+    let flatMesh = makeFlatMesh(state.width);
+    // Curved screen (cylindrical segment)
+    let curvedMesh = makeCurvedMesh(state.width, 1.2); // radius ~1.2m
+    scene.add(flatMesh, curvedMesh);
+    updateScreenVisibility();
+
+    function makeFlatMesh(width){
+      const aspect = 16/9;
+      const geo = new THREE.PlaneGeometry(width, width/aspect, 1, 1);
+      const mesh = new THREE.Mesh(geo, material);
+      mesh.matrixAutoUpdate = false;
+      return mesh;
+    }
+    function makeCurvedMesh(width, radius){
+      const aspect = 16/9;
+      const height = width/aspect;
+      const segsX = 64, segsY = 36;
+      const geo = new THREE.PlaneGeometry(width, height, segsX, segsY);
+      // Bend to cylinder
+      const pos = geo.attributes.position;
+      for(let i=0;i<pos.count;i++){
+        const x = pos.getX(i);
+        const y = pos.getY(i);
+        const theta = x / radius; // radians per meter
+        const nx = Math.sin(theta)*radius;
+        const nz = radius - Math.cos(theta)*radius;
+        pos.setXYZ(i, nx, y, -nz);
+      }
+      pos.needsUpdate = true;
+      geo.computeVertexNormals();
+      const mesh = new THREE.Mesh(geo, material);
+      mesh.matrixAutoUpdate = false;
+      return mesh;
+    }
+
+    function placeScreens(){
+      const dist = state.distance;
+      // 카메라 앞 dist 미터 위치
+      const T = new THREE.Matrix4().makeTranslation(0, 0, -dist);
+      const M = new THREE.Matrix4().multiplyMatrices(camera.matrixWorld, T);
+      flatMesh.matrix.copy(M);
+      curvedMesh.matrix.copy(M);
+      flatMesh.lookAt(camera.position);
+      curvedMesh.lookAt(camera.position);
+    }
+
+    function updateScreenVisibility(){
+      flatMesh.visible = (state.shape==="flat");
+      curvedMesh.visible = (state.shape==="curved");
+    }
+
+    // ----- UI wiring (PC) -----
+    const $ = id=>document.getElementById(id);
+    $('fileVideo').addEventListener('change', e=>{
+      const f=e.target.files?.[0]; if(!f) return;
+      const url=URL.createObjectURL(f);
+      video.src=url;
+      video.onloadedmetadata=()=>{
+        vidW = video.videoWidth||1920; vidH = video.videoHeight||1080;
+        sourceTex = new THREE.VideoTexture(video);
+        sourceTex.colorSpace = THREE.SRGBColorSpace;
+        material.uniforms.map.value = sourceTex;
+        $('play').click();
+      };
+    });
+    $('play').onclick = async ()=>{
+      if(sourceTex===videoTex && !video.paused){ video.pause(); }
+      else { if(sourceTex!==phTex) await video.play().catch(()=>{}); }
+    };
+    $('grayMode').onchange = ()=>{ state.grayMode = parseInt($('grayMode').value,10); material.uniforms.grayMode.value = state.grayMode; };
+    $('screenShape').onchange = ()=>{ state.shape = $('screenShape').value; updateScreenVisibility(); };
+    $('distance').onchange = ()=>{ state.distance = parseFloat($('distance').value); };
+    $('width').onchange = ()=>{
+      state.width = parseFloat($('width').value);
+      scene.remove(flatMesh, curvedMesh);
+      flatMesh.geometry.dispose(); curvedMesh.geometry.dispose();
+      flatMesh = makeFlatMesh(state.width);
+      curvedMesh = makeCurvedMesh(state.width, 1.2);
+      flatMesh.matrixAutoUpdate = curvedMesh.matrixAutoUpdate = false;
+      scene.add(flatMesh, curvedMesh);
+      updateScreenVisibility();
+    };
+
+    // ----- VR Controller buttons -----
+    let lastButtons = {};
+    const distances = [1.5, 2.0, 2.5, 3.0];
+    function pollControllers(){
+      const session = renderer.xr.getSession?.();
+      if(!session) return;
+      const srcs = session.inputSources || [];
+      for(const src of srcs){
+        const gp = src.gamepad;
+        if(!gp) continue;
+        const id = (src.handedness||"unknown")+":"+gp.id;
+        const prev = lastButtons[id] || [];
+        gp.buttons.forEach((b,i)=>{
+          const was = prev[i]?.pressed || false;
+          const now = !!b.pressed;
+          if(!was && now){
+            onButtonPress(src.handedness, i);
+          }
+        });
+        lastButtons[id] = gp.buttons.map(b=>({pressed:b.pressed}));
+      }
+    }
+    function onButtonPress(handedness, index){
+      if(handedness==="left"){
+        if(index===0 || index===3){ // X 또는 스틱 클릭 등
+          state.grayMode = (state.grayMode+1)%4;
+          material.uniforms.grayMode.value = state.grayMode;
+          $('grayMode').value = String(state.grayMode);
+        }else if(index===1){        // Y
+          state.shape = (state.shape==="flat"?"curved":"flat");
+          $('screenShape').value = state.shape;
+          updateScreenVisibility();
+        }
+      }else if(handedness==="right"){
+        if(index===0 || index===3){ // A 또는 스틱 클릭 등
+          const i = distances.indexOf(state.distance);
+          const ni = (i+1)%distances.length;
+          state.distance = distances[ni];
+          $('distance').value = String(state.distance);
+        }
+      }
+    }
+
+    // ----- Render loop -----
+    renderer.setAnimationLoop(()=>{
+      if(sourceTex && sourceTex.isVideoTexture && video.readyState>=2) sourceTex.needsUpdate = true;
+      camera.updateMatrixWorld();
+      placeScreens();
+      renderer.render(scene, camera);
+      pollControllers();
+    });
+  </script>
+</body>
+</html>
